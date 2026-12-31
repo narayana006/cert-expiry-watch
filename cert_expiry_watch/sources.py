@@ -96,9 +96,13 @@ def load_pem_file(path: str | Path) -> list[x509.Certificate]:
     Only CERTIFICATE blocks are parsed; private keys in the same file are
     ignored. Raises ValueError if the file contains no certificate.
     """
-    data = Path(path).read_bytes()
+    return parse_pem(Path(path).read_bytes())
+
+
+def parse_pem(data: bytes) -> list[x509.Certificate]:
+    """Return every certificate in PEM data; ValueError if there is none."""
     if b"-----BEGIN CERTIFICATE-----" not in data:
-        raise ValueError("no PEM certificate found in file")
+        raise ValueError("no PEM certificate found")
     return x509.load_pem_x509_certificates(data)
 
 

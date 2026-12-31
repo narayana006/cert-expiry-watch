@@ -7,12 +7,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 from cryptography import x509
 from cryptography.x509.oid import NameOID
 
-from .sources import Target, fetch_certificate, load_pem_file
+from .kube import KubeItem
+from .sources import Target, fetch_certificate, load_pem_file, parse_pem
 
 OK = "ok"
 EXPIRING = "expiring"
@@ -25,13 +26,14 @@ class Result:
     """The outcome of checking one certificate (or failing to)."""
 
     source: str
-    kind: str  # "host" or "file"
+    kind: str  # "host", "file" or "secret"
     status: str
     subject: str | None = None
     issuer: str | None = None
     not_after: str | None = None  # ISO 8601, UTC
     days_remaining: int | None = None
     san: list[str] = field(default_factory=list)
+    used_by: list[str] = field(default_factory=list)  # ingresses serving a secret
     error: str | None = None
 
     def to_dict(self) -> dict:
@@ -115,6 +117,26 @@ def check_file(path: Path, now: datetime, warn_days: int) -> list[Result]:
     return results
 
 
+def check_secret(item: KubeItem, now: datetime, warn_days: int) -> list[Result]:
+    """Check every certificate in a Kubernetes secret's ``tls.crt``."""
+    error = item.error
+    certs: list[x509.Certificate] = []
+    if error is None:
+        try:
+            certs = parse_pem(item.pem)
+        except ValueError as exc:
+            error = str(exc)
+    if error is not None:
+        return [Result(item.source, "secret", ERROR, used_by=item.used_by, error=error)]
+    results = []
+    for index, cert in enumerate(certs, 1):
+        source = item.source if len(certs) == 1 else f"{item.source}#{index}"
+        result = evaluate(cert, source, "secret", now, warn_days)
+        result.used_by = item.used_by
+        results.append(result)
+    return results
+
+
 def run_checks(
     targets: list[Target],
     files: list[Path],
@@ -122,8 +144,9 @@ def run_checks(
     timeout: float = 5.0,
     now: datetime | None = None,
     workers: int = 16,
+    secrets: Sequence[KubeItem] = (),
 ) -> list[Result]:
-    """Check all hosts (in parallel) and files, most urgent first."""
+    """Check all hosts (in parallel), files and secrets, most urgent first."""
     now = now or datetime.now(timezone.utc)
     results: list[Result] = []
     if targets:
@@ -131,6 +154,8 @@ def run_checks(
             results.extend(pool.map(lambda t: check_host(t, now, warn_days, timeout), targets))
     for path in files:
         results.extend(check_file(path, now, warn_days))
+    for item in secrets:
+        results.extend(check_secret(item, now, warn_days))
     return sorted(results, key=_urgency)
 
 
